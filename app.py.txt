@@ -1,0 +1,763 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import yfinance as yf
+import plotly.graph_objects as go
+from datetime import datetime, timedelta
+
+
+# ============================================================
+# CONFIGURAÇÃO DA PÁGINA
+# ============================================================
+
+st.set_page_config(
+    page_title="Global Macro Stress Model",
+    page_icon="📉",
+    layout="wide"
+)
+
+
+# ============================================================
+# PARÂMETROS DO MODELO
+# ============================================================
+
+LOOKBACK_DAYS = 365
+SHORT_WINDOW = 20
+MEDIUM_WINDOW = 60
+LONG_WINDOW = 120
+
+
+ASSETS = {
+    "S&P 500": "^GSPC",
+    "Nasdaq 100": "^NDX",
+    "VIX": "^VIX",
+    "DXY": "DX-Y.NYB",
+    "US 10Y": "^TNX",
+    "High Yield ETF": "HYG",
+    "Investment Grade ETF": "LQD",
+    "Long Treasury ETF": "TLT",
+    "Oil ETF": "USO",
+    "Brent Oil": "BZ=F",
+    "WTI Oil": "CL=F",
+    "USDJPY": "JPY=X",
+    "EURJPY": "EURJPY=X",
+    "AUDJPY": "AUDJPY=X",
+    "USDBRL": "BRL=X",
+    "Brazil ETF": "EWZ",
+    "Financials ETF": "XLF",
+    "Regional Banks ETF": "KRE",
+    "Russell 2000": "^RUT"
+}
+
+
+# ============================================================
+# FUNÇÕES DE DADOS
+# ============================================================
+
+@st.cache_data(ttl=3600)
+def download_data(tickers, period="2y"):
+    data = {}
+
+    for name, ticker in tickers.items():
+        try:
+            df = yf.download(
+                ticker,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                progress=False
+            )
+
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    close = df["Close"].iloc[:, 0]
+                else:
+                    close = df["Close"]
+
+                close = close.dropna()
+                data[name] = close
+
+        except Exception:
+            pass
+
+    if not data:
+        return pd.DataFrame()
+
+    prices = pd.concat(data, axis=1)
+    prices = prices.dropna(how="all")
+    prices = prices.ffill()
+
+    return prices
+
+
+def normalize_score(value, low, high, inverse=False):
+    """
+    Transforma um valor em score de 0 a 100.
+    Se inverse=True, valores menores geram score maior.
+    """
+    if pd.isna(value):
+        return 50
+
+    score = (value - low) / (high - low) * 100
+    score = max(0, min(100, score))
+
+    if inverse:
+        score = 100 - score
+
+    return score
+
+
+def safe_last(series):
+    try:
+        return float(series.dropna().iloc[-1])
+    except Exception:
+        return np.nan
+
+
+def pct_change_over(series, window):
+    try:
+        return float(series.pct_change(window).dropna().iloc[-1] * 100)
+    except Exception:
+        return np.nan
+
+
+def moving_average_slope(series, short=20, long=60):
+    try:
+        ma_short = series.rolling(short).mean()
+        ma_long = series.rolling(long).mean()
+        return float((ma_short.iloc[-1] / ma_long.iloc[-1] - 1) * 100)
+    except Exception:
+        return np.nan
+
+
+def rolling_zscore(series, window=120):
+    try:
+        s = series.dropna()
+        mean = s.rolling(window).mean()
+        std = s.rolling(window).std()
+        z = (s - mean) / std
+        return float(z.iloc[-1])
+    except Exception:
+        return np.nan
+
+
+# ============================================================
+# MÓDULOS DO MODELO
+# ============================================================
+
+def calculate_credit_stress(prices):
+    """
+    Mede stress de crédito.
+    Quanto pior HYG/LQD e pior bancos regionais, maior o risco.
+    """
+
+    scores = []
+
+    if "High Yield ETF" in prices:
+        hyg_60 = pct_change_over(prices["High Yield ETF"], 60)
+        scores.append(normalize_score(hyg_60, -8, 4, inverse=True))
+
+    if "Investment Grade ETF" in prices:
+        lqd_60 = pct_change_over(prices["Investment Grade ETF"], 60)
+        scores.append(normalize_score(lqd_60, -8, 4, inverse=True))
+
+    if "Regional Banks ETF" in prices:
+        kre_60 = pct_change_over(prices["Regional Banks ETF"], 60)
+        scores.append(normalize_score(kre_60, -15, 8, inverse=True))
+
+    if "Financials ETF" in prices:
+        xlf_60 = pct_change_over(prices["Financials ETF"], 60)
+        scores.append(normalize_score(xlf_60, -12, 8, inverse=True))
+
+    if "High Yield ETF" in prices and "Investment Grade ETF" in prices:
+        ratio = prices["High Yield ETF"] / prices["Investment Grade ETF"]
+        ratio_change = pct_change_over(ratio, 60)
+        scores.append(normalize_score(ratio_change, -6, 4, inverse=True))
+
+    if len(scores) == 0:
+        return 50
+
+    return float(np.nanmean(scores))
+
+
+def calculate_liquidity_stress(prices):
+    """
+    Mede stress de liquidez.
+    Dólar forte, juros longos subindo, TLT caindo e VIX alto elevam risco.
+    """
+
+    scores = []
+
+    if "DXY" in prices:
+        dxy_60 = pct_change_over(prices["DXY"], 60)
+        scores.append(normalize_score(dxy_60, -3, 6))
+
+    if "US 10Y" in prices:
+        us10y_60 = pct_change_over(prices["US 10Y"], 60)
+        scores.append(normalize_score(us10y_60, -10, 35))
+
+    if "Long Treasury ETF" in prices:
+        tlt_60 = pct_change_over(prices["Long Treasury ETF"], 60)
+        scores.append(normalize_score(tlt_60, -12, 6, inverse=True))
+
+    if "VIX" in prices:
+        vix = safe_last(prices["VIX"])
+        scores.append(normalize_score(vix, 12, 35))
+
+    if len(scores) == 0:
+        return 50
+
+    return float(np.nanmean(scores))
+
+
+def calculate_oil_stress(prices):
+    """
+    Mede risco do petróleo.
+    Alta rápida do Brent/WTI aumenta risco inflacionário e geopolítico.
+    """
+
+    scores = []
+
+    for asset in ["Brent Oil", "WTI Oil", "Oil ETF"]:
+        if asset in prices:
+            oil_60 = pct_change_over(prices[asset], 60)
+            oil_z = rolling_zscore(prices[asset], 120)
+
+            scores.append(normalize_score(oil_60, -15, 35))
+            scores.append(normalize_score(oil_z, -1, 3))
+
+    if len(scores) == 0:
+        return 50
+
+    return float(np.nanmean(scores))
+
+
+def calculate_fx_stress(prices):
+    """
+    Mede stress cambial.
+    Iene, dólar e real são usados como sensores de desalavancagem global.
+    """
+
+    scores = []
+
+    if "DXY" in prices:
+        dxy_60 = pct_change_over(prices["DXY"], 60)
+        scores.append(normalize_score(dxy_60, -3, 6))
+
+    if "USDJPY" in prices:
+        usdjpy_20 = pct_change_over(prices["USDJPY"], 20)
+
+        # Queda forte do USDJPY pode indicar unwind de carry trade.
+        jpy_stress = normalize_score(usdjpy_20, -7, 4, inverse=True)
+        scores.append(jpy_stress)
+
+    if "EURJPY" in prices:
+        eurjpy_20 = pct_change_over(prices["EURJPY"], 20)
+        scores.append(normalize_score(eurjpy_20, -7, 4, inverse=True))
+
+    if "AUDJPY" in prices:
+        audjpy_20 = pct_change_over(prices["AUDJPY"], 20)
+        scores.append(normalize_score(audjpy_20, -8, 5, inverse=True))
+
+    if "USDBRL" in prices:
+        usdbrl_60 = pct_change_over(prices["USDBRL"], 60)
+        scores.append(normalize_score(usdbrl_60, -5, 12))
+
+    if len(scores) == 0:
+        return 50
+
+    return float(np.nanmean(scores))
+
+
+def calculate_equity_fragility(prices):
+    """
+    Mede fragilidade das bolsas.
+    Bolsa subindo com VIX baixo pode parecer saudável,
+    mas queda em small caps, bancos ou divergência com crédito aumenta risco.
+    """
+
+    scores = []
+
+    if "S&P 500" in prices:
+        spx_20 = pct_change_over(prices["S&P 500"], 20)
+        spx_60 = pct_change_over(prices["S&P 500"], 60)
+        spx_slope = moving_average_slope(prices["S&P 500"], 20, 60)
+
+        scores.append(normalize_score(spx_20, -8, 6, inverse=True))
+        scores.append(normalize_score(spx_60, -12, 10, inverse=True))
+        scores.append(normalize_score(spx_slope, -5, 5, inverse=True))
+
+    if "Nasdaq 100" in prices:
+        ndx_60 = pct_change_over(prices["Nasdaq 100"], 60)
+        scores.append(normalize_score(ndx_60, -15, 12, inverse=True))
+
+    if "Russell 2000" in prices:
+        rut_60 = pct_change_over(prices["Russell 2000"], 60)
+        scores.append(normalize_score(rut_60, -15, 10, inverse=True))
+
+    if "Brazil ETF" in prices:
+        ewz_60 = pct_change_over(prices["Brazil ETF"], 60)
+        scores.append(normalize_score(ewz_60, -18, 12, inverse=True))
+
+    if "VIX" in prices:
+        vix = safe_last(prices["VIX"])
+        scores.append(normalize_score(vix, 12, 35))
+
+    if len(scores) == 0:
+        return 50
+
+    return float(np.nanmean(scores))
+
+
+def calculate_timing_score(prices, credit_stress):
+    """
+    Timing Score para entrada em PUT.
+    Separado do risco macro.
+    Um crash risk alto não significa entrada imediata.
+    """
+
+    scores = []
+
+    if "VIX" in prices:
+        vix = safe_last(prices["VIX"])
+        vix_20 = pct_change_over(prices["VIX"], 20)
+
+        scores.append(normalize_score(vix, 13, 32))
+        scores.append(normalize_score(vix_20, -20, 80))
+
+    if "S&P 500" in prices:
+        spx = prices["S&P 500"]
+        spx_20 = pct_change_over(spx, 20)
+        spx_slope = moving_average_slope(spx, 20, 60)
+
+        scores.append(normalize_score(spx_20, -8, 5, inverse=True))
+        scores.append(normalize_score(spx_slope, -4, 4, inverse=True))
+
+        # Rompimento de média de 60 dias
+        try:
+            last = spx.iloc[-1]
+            ma60 = spx.rolling(60).mean().iloc[-1]
+            break_score = 80 if last < ma60 else 35
+            scores.append(break_score)
+        except Exception:
+            pass
+
+    if "High Yield ETF" in prices:
+        hyg_20 = pct_change_over(prices["High Yield ETF"], 20)
+        scores.append(normalize_score(hyg_20, -5, 3, inverse=True))
+
+    # Confirmação pelo crédito
+    scores.append(credit_stress)
+
+    if len(scores) == 0:
+        return 50
+
+    return float(np.nanmean(scores))
+
+
+def calculate_political_risk_manual():
+    """
+    Risco político/fiscal manual.
+    Ajustável no painel.
+    """
+    return st.sidebar.slider(
+        "Risco político/fiscal manual",
+        min_value=0,
+        max_value=100,
+        value=55,
+        step=5
+    )
+
+
+def calculate_global_crash_risk(
+    credit_stress,
+    liquidity_stress,
+    oil_stress,
+    fx_stress,
+    equity_fragility,
+    political_risk
+):
+    """
+    Modelo principal.
+    Pesos inspirados no nosso modelo macro.
+    """
+
+    global_risk = (
+        credit_stress * 0.25 +
+        liquidity_stress * 0.20 +
+        fx_stress * 0.15 +
+        oil_stress * 0.15 +
+        equity_fragility * 0.15 +
+        political_risk * 0.10
+    )
+
+    return float(global_risk)
+
+
+def classify_risk(score):
+    if score < 30:
+        return "Baixo", "🟢"
+    elif score < 50:
+        return "Moderado", "🟡"
+    elif score < 70:
+        return "Elevado", "🟠"
+    elif score < 85:
+        return "Alto", "🔴"
+    else:
+        return "Extremo", "🚨"
+
+
+def classify_timing(score):
+    if score < 35:
+        return "Sem entrada clara em PUT"
+    elif score < 55:
+        return "Aguardar confirmação"
+    elif score < 70:
+        return "Atenção para entrada tática"
+    elif score < 85:
+        return "PUT começa a ficar interessante"
+    else:
+        return "Sinal agressivo de proteção/PUT"
+
+
+# ============================================================
+# DASHBOARD
+# ============================================================
+
+st.title("📉 Global Macro Stress Model")
+st.caption("Modelo macro de risco sistêmico, crédito, petróleo, câmbio, liquidez e timing para PUT.")
+
+st.sidebar.title("Configurações")
+
+period = st.sidebar.selectbox(
+    "Período de dados",
+    ["6mo", "1y", "2y", "5y"],
+    index=2
+)
+
+manual_political_risk = calculate_political_risk_manual()
+
+st.sidebar.markdown("---")
+st.sidebar.write("**Pesos do modelo principal:**")
+st.sidebar.write("Credit Stress: 25%")
+st.sidebar.write("Liquidity Stress: 20%")
+st.sidebar.write("FX Stress: 15%")
+st.sidebar.write("Oil Stress: 15%")
+st.sidebar.write("Equity Fragility: 15%")
+st.sidebar.write("Political/Fiscal Risk: 10%")
+
+
+with st.spinner("Carregando dados de mercado..."):
+    prices = download_data(ASSETS, period=period)
+
+
+if prices.empty:
+    st.error("Não foi possível carregar os dados. Tente atualizar a página.")
+    st.stop()
+
+
+# ============================================================
+# CÁLCULO DOS SCORES
+# ============================================================
+
+credit_stress = calculate_credit_stress(prices)
+liquidity_stress = calculate_liquidity_stress(prices)
+oil_stress = calculate_oil_stress(prices)
+fx_stress = calculate_fx_stress(prices)
+equity_fragility = calculate_equity_fragility(prices)
+political_risk = manual_political_risk
+
+global_crash_risk = calculate_global_crash_risk(
+    credit_stress,
+    liquidity_stress,
+    oil_stress,
+    fx_stress,
+    equity_fragility,
+    political_risk
+)
+
+timing_score = calculate_timing_score(prices, credit_stress)
+
+risk_label, risk_icon = classify_risk(global_crash_risk)
+timing_label = classify_timing(timing_score)
+
+
+# ============================================================
+# PAINEL PRINCIPAL
+# ============================================================
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    st.metric(
+        label="Global Crash Risk",
+        value=f"{global_crash_risk:.0f}/100",
+        delta=f"{risk_icon} {risk_label}"
+    )
+
+with col2:
+    st.metric(
+        label="Timing Score PUT",
+        value=f"{timing_score:.0f}/100",
+        delta=timing_label
+    )
+
+with col3:
+    st.metric(
+        label="Última atualização",
+        value=datetime.now().strftime("%d/%m/%Y %H:%M")
+    )
+
+
+st.markdown("---")
+
+
+# ============================================================
+# SCORES POR MÓDULO
+# ============================================================
+
+scores_df = pd.DataFrame({
+    "Módulo": [
+        "Credit Stress",
+        "Liquidity Stress",
+        "Oil Stress",
+        "FX Stress",
+        "Equity Fragility",
+        "Political/Fiscal Risk",
+        "Global Crash Risk",
+        "Timing Score PUT"
+    ],
+    "Score": [
+        credit_stress,
+        liquidity_stress,
+        oil_stress,
+        fx_stress,
+        equity_fragility,
+        political_risk,
+        global_crash_risk,
+        timing_score
+    ]
+})
+
+scores_df["Score"] = scores_df["Score"].round(1)
+
+col_a, col_b = st.columns([1, 1])
+
+with col_a:
+    st.subheader("Scores do Modelo")
+    st.dataframe(scores_df, use_container_width=True, hide_index=True)
+
+with col_b:
+    st.subheader("Radar de Stress")
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatterpolar(
+        r=[
+            credit_stress,
+            liquidity_stress,
+            oil_stress,
+            fx_stress,
+            equity_fragility,
+            political_risk
+        ],
+        theta=[
+            "Crédito",
+            "Liquidez",
+            "Petróleo",
+            "Câmbio",
+            "Bolsas",
+            "Político/Fiscal"
+        ],
+        fill="toself",
+        name="Stress"
+    ))
+
+    fig.update_layout(
+        polar=dict(
+            radialaxis=dict(
+                visible=True,
+                range=[0, 100]
+            )
+        ),
+        showlegend=False,
+        height=420
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+
+st.markdown("---")
+
+
+# ============================================================
+# GRÁFICOS DE MERCADO
+# ============================================================
+
+st.subheader("Gráficos principais")
+
+chart_assets = st.multiselect(
+    "Selecione os ativos para visualizar",
+    list(prices.columns),
+    default=[x for x in ["S&P 500", "VIX", "DXY", "High Yield ETF", "Brent Oil", "USDJPY"] if x in prices.columns]
+)
+
+if chart_assets:
+    normalized = prices[chart_assets] / prices[chart_assets].iloc[0] * 100
+
+    fig2 = go.Figure()
+
+    for asset in chart_assets:
+        fig2.add_trace(go.Scatter(
+            x=normalized.index,
+            y=normalized[asset],
+            mode="lines",
+            name=asset
+        ))
+
+    fig2.update_layout(
+        title="Ativos normalizados - base 100",
+        height=500,
+        xaxis_title="Data",
+        yaxis_title="Base 100"
+    )
+
+    st.plotly_chart(fig2, use_container_width=True)
+
+
+# ============================================================
+# TABELA DE VARIAÇÕES
+# ============================================================
+
+st.subheader("Variações recentes")
+
+variation_rows = []
+
+for asset in prices.columns:
+    series = prices[asset]
+
+    variation_rows.append({
+        "Ativo": asset,
+        "Último": round(safe_last(series), 2),
+        "5D %": round(pct_change_over(series, 5), 2),
+        "20D %": round(pct_change_over(series, 20), 2),
+        "60D %": round(pct_change_over(series, 60), 2),
+        "Z-Score 120D": round(rolling_zscore(series, 120), 2)
+    })
+
+variation_df = pd.DataFrame(variation_rows)
+st.dataframe(variation_df, use_container_width=True, hide_index=True)
+
+
+st.markdown("---")
+
+
+# ============================================================
+# RELATÓRIO AUTOMÁTICO
+# ============================================================
+
+st.subheader("Leitura do Modelo")
+
+report = []
+
+report.append(f"**Global Crash Risk:** {global_crash_risk:.0f}/100 — {risk_label}.")
+report.append(f"**Timing Score para PUT:** {timing_score:.0f}/100 — {timing_label}.")
+
+if credit_stress >= 70:
+    report.append("O módulo de crédito está em zona de stress elevado. Isso sugere fragilidade em high yield, crédito privado, bancos ou financiamento de risco.")
+elif credit_stress >= 50:
+    report.append("O crédito mostra sinais intermediários de pressão, mas ainda sem colapso confirmado.")
+else:
+    report.append("O crédito ainda não mostra stress sistêmico relevante.")
+
+if liquidity_stress >= 70:
+    report.append("A liquidez global está apertada. Dólar forte, juros longos ou volatilidade podem estar pressionando ativos de risco.")
+elif liquidity_stress >= 50:
+    report.append("A liquidez está em zona de atenção.")
+else:
+    report.append("A liquidez ainda parece relativamente controlada.")
+
+if oil_stress >= 70:
+    report.append("O petróleo está adicionando pressão relevante ao cenário macro, com risco inflacionário e geopolítico.")
+elif oil_stress >= 50:
+    report.append("O petróleo está em nível de atenção, mas ainda não é o principal vetor de stress.")
+else:
+    report.append("O petróleo não está gerando stress extremo neste momento.")
+
+if fx_stress >= 70:
+    report.append("O câmbio mostra sinais fortes de stress. Atenção especial para DXY, JPY e moedas de risco.")
+elif fx_stress >= 50:
+    report.append("O câmbio está em zona intermediária de alerta.")
+else:
+    report.append("O câmbio ainda não confirma stress global severo.")
+
+if equity_fragility >= 70:
+    report.append("As bolsas estão frágeis. Pode haver divergência entre índices, small caps, bancos, VIX ou crédito.")
+elif equity_fragility >= 50:
+    report.append("As bolsas mostram fragilidade moderada.")
+else:
+    report.append("As bolsas ainda não mostram deterioração técnica forte.")
+
+if global_crash_risk >= 70 and timing_score < 60:
+    report.append("Conclusão: o risco macro está alto, mas o timing de entrada em PUT ainda exige confirmação. Evita-se comprar volatilidade cedo demais.")
+elif global_crash_risk >= 70 and timing_score >= 60:
+    report.append("Conclusão: o risco macro está alto e o timing começa a favorecer proteção ou compra tática de PUT.")
+elif global_crash_risk < 50:
+    report.append("Conclusão: o modelo ainda não indica ambiente de crash. Operações agressivas em PUT exigiriam gatilho técnico muito claro.")
+else:
+    report.append("Conclusão: ambiente de atenção. Ainda não é crash confirmado, mas há sinais que precisam ser monitorados.")
+
+for item in report:
+    st.markdown(f"- {item}")
+
+
+st.markdown("---")
+
+
+# ============================================================
+# ALERTAS OPERACIONAIS
+# ============================================================
+
+st.subheader("Alertas objetivos")
+
+alerts = []
+
+if global_crash_risk >= 85:
+    alerts.append("🚨 Global Crash Risk em zona extrema.")
+elif global_crash_risk >= 70:
+    alerts.append("🔴 Global Crash Risk em zona alta.")
+
+if credit_stress >= 75:
+    alerts.append("🔴 Crédito em stress elevado. Atenção para private credit, high yield e bancos.")
+
+if liquidity_stress >= 75:
+    alerts.append("🔴 Liquidez global apertada.")
+
+if fx_stress >= 75:
+    alerts.append("🔴 Stress cambial elevado. Monitorar JPY, DXY e BRL.")
+
+if oil_stress >= 75:
+    alerts.append("🔴 Petróleo adicionando stress macro relevante.")
+
+if timing_score >= 70:
+    alerts.append("📉 Timing Score indica que PUT/proteção começa a ficar mais interessante.")
+
+if global_crash_risk >= 70 and timing_score < 55:
+    alerts.append("⚠️ Risco alto, mas timing ainda não confirmou entrada agressiva.")
+
+if not alerts:
+    alerts.append("🟢 Nenhum alerta extremo no momento.")
+
+for alert in alerts:
+    st.write(alert)
+
+
+# ============================================================
+# RODAPÉ
+# ============================================================
+
+st.markdown("---")
+st.caption(
+    "Modelo educacional e analítico. Não é recomendação de investimento. "
+    "Os scores dependem da qualidade dos dados disponíveis via Yahoo Finance/yfinance."
+)
